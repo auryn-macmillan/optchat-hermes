@@ -89,6 +89,7 @@ class OptChatEngine(ContextEngine):
     def on_session_start(self, session_id: str, **kwargs) -> None:
         self.session_id = session_id or "default"
         store = self._store()
+        store.touch()  # a live session keeps the write lease; idle release is for abandoned ones
         store.high = min(store.high, HIGH_DEFAULT)
         logger.info("optchat: session %s — T=%d covered=%d view=%dB%s",
                     self.session_id, store.T, store.covered, store.view_bytes(),
@@ -125,6 +126,10 @@ class OptChatEngine(ContextEngine):
         if self.threshold_tokens and pt > self.threshold_tokens:
             return True
         store = self._store()
+        if store.read_only:
+            store.refresh_readonly()
+        if store.needs_rebuild or store.covered > store.T:
+            return False
         return store.view_bytes() > store.high  # batch synchronously on demand
 
     def should_compress_preflight(self, messages: List[dict]) -> bool:
@@ -134,19 +139,60 @@ class OptChatEngine(ContextEngine):
         return True
 
     def has_content_to_compress(self, messages: List[dict]) -> bool:
-        return self._store().T >= ENGAGE_MIN
+        store = self._store()
+        return store.T >= ENGAGE_MIN and not store.needs_rebuild
 
     # ---------------------------------------------------------------- request swap
     def select_context(self, request_messages, *, conversation_messages=None,
                        incoming_message=None, budget_tokens: int = 0):
         store = self._store()
-        logger.debug("optchat: select_context (T=%d covered=%d ro=%s req=%d)",
-                     store.T, store.covered, store.read_only, len(request_messages or ()))
+        conv = list(conversation_messages or [])
+        logger.debug("optchat: select_context (T=%d covered=%d ro=%s corrupt=%s req=%d)",
+                     store.T, store.covered, store.read_only, store.corrupt,
+                     len(request_messages or ()))
         if self._llm is None:
             return None
         try:
-            store.ingest(conversation_messages or [])  # also retries a lost lease
+            # A rebuild needs the current host transcript, including the message that
+            # triggered this request if the host has not persisted it yet.
+            rebuild_input = list(conv)
+            if isinstance(incoming_message, dict) and incoming_message:
+                inc_uid = str(incoming_message.get("message_uid") or "")
+                if not inc_uid or all(
+                        str((m or {}).get("message_uid") or "") != inc_uid
+                        for m in rebuild_input):
+                    rebuild_input.append(incoming_message)
+            rebuilt = False
+            if store.needs_rebuild:
+                if store.read_only:
+                    logger.warning("optchat: no-swap corrupt store (read-only, T=%d)", store.T)
+                    return None
+                store.rebuild(rebuild_input)
+                rebuilt = True
+                if store.needs_rebuild:
+                    logger.warning("optchat: rebuild failed; leaving request unchanged")
+                    return None
+                logger.warning("optchat: rebuilt corrupt store (T=%d covered=%d)",
+                               store.T, store.covered)
+            if not rebuilt:
+                store.ingest(conv)  # also retries a lost lease
+            store.touch()
             if store.read_only:
+                # Another process owns the write lease. Still swap in the view from the
+                # on-disk tree: bailing out here sent the whole raw transcript and
+                # overflowed the window (then compression had nothing to shrink).
+                store.refresh_readonly()
+            if store.needs_rebuild:
+                logger.warning("optchat: no-swap corrupt store (T=%d covered=%d ro=%s)",
+                               store.T, store.covered, store.read_only)
+                return None
+            if store.covered > store.T:
+                # The view claims to cover messages that are not in the log: a rewind or a
+                # failed repair. Never hand that view to the model.
+                if not store.read_only:
+                    store.rebuild(rebuild_input)
+                logger.warning("optchat: no-swap covered>T (T=%d covered=%d ro=%s)",
+                               store.T, store.covered, store.read_only)
                 return None
             # Backpressure: if the background builder has fallen behind (un-summarized tail
             # past BACKLOG_TRIGGER), the request's recent messages ride verbatim and can grow
@@ -155,11 +201,11 @@ class OptChatEngine(ContextEngine):
             # near 0) is rebuilt rather than short-circuited. The user occasionally waits on
             # compaction, but the request size stays bounded and the backlog can never grow
             # unbounded again.
-            if store.backlog() > BACKLOG_TRIGGER and store.llm_fn is not None:
+            if not store.read_only and store.backlog() > BACKLOG_TRIGGER and store.llm_fn is not None:
                 store.catch_up(budget_nodes=CATCHUP_BUDGET,
                                deadline=time.time() + CATCHUP_DEADLINE_S,
                                target_backlog=max(0, store.T - store.covered - CATCHUP_BUDGET))
-            if store.system_prompt is None and request_messages \
+            if not store.read_only and store.system_prompt is None and request_messages \
                     and request_messages[0].get("role") == "system":
                 sp = request_messages[0].get("content")
                 if isinstance(sp, str) and sp:
@@ -168,11 +214,13 @@ class OptChatEngine(ContextEngine):
             if store.T < ENGAGE_MIN or store.covered < 8:
                 return None
             # request_messages arrive STRIPPED of message_uid (persistence-only
-            # field), so the boundary must be found on conversation_messages
-            # (which keep uids) and mapped onto the request positionally.
-            conv = list(conversation_messages or [])
-            if conv:
-                _, split_c, replaced = self._boundary(conv, store)
+            # field), so the boundary must be found on the uid-bearing history and mapped
+            # onto the request positionally. Include the incoming message when the host has
+            # not persisted it yet; otherwise the map is off by one and the repair turn
+            # would fail open to the raw transcript.
+            boundary_conv = rebuild_input
+            if boundary_conv:
+                _, split_c, replaced = self._boundary(boundary_conv, store)
                 lead = 0
                 while lead < len(request_messages) \
                         and (request_messages[lead] or {}).get("role") == "system":
@@ -180,7 +228,7 @@ class OptChatEngine(ContextEngine):
                 # The request is the stripped copy of the history, possibly
                 # head-compacted: assume head-drop, then VERIFY by content so a
                 # misaligned map can never swap uncovered messages. Fail-open.
-                drop = max(0, len(conv) - len(request_messages))
+                drop = max(0, len(boundary_conv) - len(request_messages))
                 # request_messages = build_api_messages(conv) prepends the system prompt
                 # (and any prefill), so it is conv shifted forward by exactly the front
                 # offset: len(request) - len(conv). Map the store boundary (an index into
@@ -188,22 +236,24 @@ class OptChatEngine(ContextEngine):
                 # only handled request SHORTER than conv (head-drop) and clamped the
                 # leading system prompt away, so a system-prompted request missed every
                 # swap (drop=0 -> split=split_c -> compared conv[k] vs request[k]=conv[k-1]).
-                split = split_c + (len(request_messages) - len(conv))
-                if split_c >= len(conv) and split >= len(request_messages):
+                split = split_c + (len(request_messages) - len(boundary_conv))
+                if split_c >= len(boundary_conv) and split >= len(request_messages):
                     split = len(request_messages)
-                elif split_c >= len(conv) or not (lead < split < len(request_messages)) \
-                        or (conv[split_c] or {}).get("role") != (request_messages[split] or {}).get("role") \
-                        or str((conv[split_c] or {}).get("content") or "")[:80] \
+                elif split_c >= len(boundary_conv) or not (lead < split < len(request_messages)) \
+                        or (boundary_conv[split_c] or {}).get("role") != (request_messages[split] or {}).get("role") \
+                        or str((boundary_conv[split_c] or {}).get("content") or "")[:80] \
                            != str((request_messages[split] or {}).get("content") or "")[:80]:
                     logger.info("optchat: no-swap align-miss (split_c=%s/%d split=%s/%d drop=%d "
-                                "lead=%d replaced=%d)", split_c, len(conv), split,
+                                "lead=%d replaced=%d)", split_c, len(boundary_conv), split,
                                 len(request_messages), drop, lead, replaced)
                     return None
             else:
                 lead, split, replaced = self._boundary(list(request_messages), store)
-            if split is None or replaced < ENGAGE_REPLACE_MIN:
+            if split is None or split >= len(request_messages) \
+                    or replaced < ENGAGE_REPLACE_MIN:
                 if split is not None:
-                    logger.info("optchat: no-swap replaced=%d (split=%s)", replaced, split)
+                    logger.info("optchat: no-swap replaced=%d (split=%s/%d)",
+                                replaced, split, len(request_messages))
                 return None
             view_text = store.render_view()
             if not view_text:
@@ -222,12 +272,26 @@ class OptChatEngine(ContextEngine):
 
     @staticmethod
     def _boundary(request_messages: List[dict], store: Store):
-        """(lead_system, split_index, covered_messages_replaced)."""
+        """(lead_system, split_index, covered_messages_replaced).
+
+        The current turn must always ride verbatim: the view may summarize older history,
+        but it must never replace the newest user message or the tool calls/results after
+        it. If a stale/rewound view claims to cover the latest user row, clamping the split
+        to that row is what stops the model from answering an old compaction line instead
+        of the user (the local-843… incident).
+        """
         lead = 0
         while lead < len(request_messages) and request_messages[lead].get("role") == "system":
             lead += 1
-        replaced = 0
+        last_user = None
         for idx in range(lead, len(request_messages)):
+            msg = request_messages[idx] or {}
+            uid = str(msg.get("message_uid") or "")
+            if msg.get("role") == "user" and not uid.startswith("optchat:"):
+                last_user = idx
+        limit = last_user if last_user is not None else len(request_messages)
+        replaced = 0
+        for idx in range(lead, limit):
             uid = str((request_messages[idx] or {}).get("message_uid") or "")
             if uid.startswith("optchat:"):
                 continue
@@ -236,21 +300,39 @@ class OptChatEngine(ContextEngine):
                 replaced += 1
                 continue
             return lead, idx, replaced
-        return lead, len(request_messages), replaced
+        return lead, limit, replaced
 
     # ---------------------------------------------------------------- compress
     def compress(self, messages, current_tokens=None, focus_topic=None,
                  force=False, memory_context="") -> List[dict]:
         store = self._store()
-        if store.read_only:
-            return list(messages)
         try:
-            store.ingest(messages or [])
-            store.batch()
+            rebuilt = False
+            if store.needs_rebuild:
+                if store.read_only:
+                    return list(messages)
+                store.rebuild(list(messages or []))
+                rebuilt = True
+                if store.needs_rebuild:
+                    return list(messages)
+            if not rebuilt:
+                store.ingest(messages or [])  # also retries a lost lease
+            store.touch()
+            if store.read_only:
+                # Read-only only means "cannot append"; the view can still be rendered
+                # from the on-disk tree, so a compress here is not a no-op.
+                store.refresh_readonly()
+            elif not store.needs_rebuild:
+                store.batch()
+            if store.needs_rebuild or store.covered > store.T:
+                return list(messages)
             lead, split, replaced = self._boundary(list(messages), store)
-            if split is None or replaced < ENGAGE_REPLACE_MIN:
+            if split is None or split >= len(messages) \
+                    or replaced < ENGAGE_REPLACE_MIN:
                 return list(messages)
             view_text = store.render_view()
+            if not view_text:
+                return list(messages)
             carrier = {"role": "user",
                        "content": "<optchat-view>\n" + view_text + "\n</optchat-view>",
                        "message_uid": f"{CARRIER_PREFIX}:{store.session_id}:{int(time.time())}"}
