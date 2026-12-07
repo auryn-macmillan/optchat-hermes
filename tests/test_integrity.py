@@ -126,6 +126,47 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual((lead, split), (1, 3))
         self.assertEqual(replaced, 2)
 
+    def test_empty_placeholder_messages_do_not_break_alignment(self):
+        # Bot Chat incident 2026-12-07: the host persists empty assistant rows
+        # ("[interrupt: no assistant output]") that _expand never logs; their
+        # uids are absent from the store index and must be skipped, not treated
+        # as divergence (which failed open to the raw transcript every turn).
+        class S:
+            covered = 6
+            T = 20
+            uid_index = {"u0": 0, "a0": 1, "u1": 2, "a1": 3, "u2": 4, "a2": 5}
+
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "old", "message_uid": "u0"},
+            {"role": "assistant", "content": "old", "message_uid": "a0"},
+            {"role": "user", "content": "mid", "message_uid": "u1"},
+            {"role": "assistant", "content": "", "message_uid": "placeholder"},
+            {"role": "user", "content": "new question", "message_uid": "u-new"},
+            {"role": "tool", "content": "tool result", "message_uid": "t-new"},
+        ]
+        lead, split, replaced = OptChatEngine._boundary(messages, S())
+        self.assertEqual((lead, split), (1, 5))
+        self.assertEqual(replaced, 3)
+
+    def test_unmapped_message_still_fails_open(self):
+        # A message that WOULD be logged but is missing from the store is real
+        # divergence: the swap must still refuse rather than skip uncovered
+        # history.
+        class S:
+            covered = 6
+            T = 20
+            uid_index = {"u0": 0, "a0": 1}
+
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "old", "message_uid": "u0"},
+            {"role": "assistant", "content": "real but missing", "message_uid": "a-missing"},
+            {"role": "user", "content": "new", "message_uid": "u1"},
+        ]
+        lead, split, replaced = OptChatEngine._boundary(messages, S())
+        self.assertEqual((lead, split, replaced), (1, 2, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -292,12 +292,20 @@ class OptChatEngine(ContextEngine):
         limit = last_user if last_user is not None else len(request_messages)
         replaced = 0
         for idx in range(lead, limit):
-            uid = str((request_messages[idx] or {}).get("message_uid") or "")
+            msg = request_messages[idx] or {}
+            uid = str(msg.get("message_uid") or "")
             if uid.startswith("optchat:"):
                 continue
             first = store.uid_index.get(uid)
             if first is not None and first < store.covered:
                 replaced += 1
+                continue
+            # Messages the store never logs — empty-content placeholders such as
+            # the host's "[interrupt: no assistant output]" rows — have no uid in
+            # the index. Skip them so alignment survives; failing open here meant
+            # one placeholder permanently disabled the swap and the transcript
+            # grew to the context limit (Bot Chat incident, 2026-12-07).
+            if not Store._expand(msg):
                 continue
             return lead, idx, replaced
         return lead, limit, replaced
